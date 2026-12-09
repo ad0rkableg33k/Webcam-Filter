@@ -20,6 +20,7 @@
 <input type="file" id="pick" accept="image/*" hidden>
 <div id="hud">
   <div id="status">Loading face tracking…</div>
+  <div><label for="camPick"><b>Camera</b></label> <select id="camPick"></select></div>
   <div><b>1</b> white &nbsp; <b>2</b> ash gray &nbsp; <b>3</b> pale green &nbsp; <b>4</b> pale blue &nbsp; <b>0</b> no face paint</div>
   <div><b>E</b> eye paint on/off &nbsp; <b>- / =</b> eye paint size &nbsp; <b>B</b> solid black / light-reactive</div>
   <div><b>Drag a PNG onto this window</b> (or press <b>I</b>) to swap the art &nbsp; <b>N</b> next built-in &nbsp; <b>R</b> reset</div>
@@ -67,6 +68,7 @@ const probe = document.createElement("canvas"); probe.width = probe.height = 8;
 const probeCtx = probe.getContext("2d", { willReadFrequently: true });
 
 addEventListener("keydown", (e) => {
+  if (e.target.id === "camPick") return;   // typing in the dropdown isn't a shortcut
   const k = e.key.toLowerCase();
   if (k === "0") base = 0;
   if (BASES[k]) base = +k;
@@ -246,11 +248,63 @@ document.getElementById("pick").addEventListener("change", (e) => { loadFile(e.t
 loadBuiltIn(0);
 loadList();
 
-async function start() {
-  const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 1280, height: 720 }, audio: false });
-  video.srcObject = stream;
+// ---------- camera picker ----------
+const camPick = document.getElementById("camPick");
+let camId = "";
+try { camId = localStorage.getItem("camera") || ""; } catch (e) { /* storage blocked */ }
+
+async function openCamera(id) {
+  // Let go of the old camera first; phones often refuse to run two
+  if (video.srcObject) video.srcObject.getTracks().forEach((t) => t.stop());
+  const want = { width: { ideal: 1280 }, height: { ideal: 720 } };
+  if (id) want.deviceId = { exact: id };
+  video.srcObject = await navigator.mediaDevices.getUserMedia({ video: want, audio: false });
   await video.play();
   canvas.width = video.videoWidth; canvas.height = video.videoHeight;
+  camId = video.srcObject.getVideoTracks()[0].getSettings().deviceId || id;
+}
+
+async function listCameras() {
+  const cams = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === "videoinput");
+  camPick.replaceChildren(...cams.map((c, i) => new Option(c.label || `Camera ${i + 1}`, c.deviceId)));
+  camPick.value = camId;
+}
+
+camPick.addEventListener("change", async () => {
+  const id = camPick.value, previous = camId;
+  camPick.blur();
+  camPick.disabled = true;
+  try {
+    await openCamera(id);
+    try {
+      localStorage.setItem("camera", camId);
+      localStorage.setItem("cameraName", video.srcObject.getVideoTracks()[0].label);
+    } catch (e) { /* storage blocked */ }
+    statusEl.textContent = "Switched camera.";
+  } catch (err) {
+    statusEl.textContent = "Couldn't open that camera: " + err.message;
+    await openCamera(previous).catch(() => {});
+  }
+  camPick.disabled = false;
+  await listCameras();
+});
+
+async function start() {
+  // Remembered camera first, then whatever the browser likes
+  let camError = null;
+  await openCamera(camId)
+    .catch(() => openCamera(""))
+    .catch((err) => { camError = err; camId = ""; });
+  await listCameras();
+  // Some browsers reshuffle camera IDs between visits, so match by name too
+  let savedName = "";
+  try { savedName = localStorage.getItem("cameraName") || ""; } catch (e) { /* storage blocked */ }
+  const saved = [...camPick.options].find((o) => o.text === savedName);
+  if (saved && saved.value !== camId) {
+    await openCamera(saved.value).catch(() => openCamera("")).catch((err) => { camError = err; });
+    await listCameras();
+  }
+  navigator.mediaDevices.addEventListener("devicechange", listCameras);
 
   const fileset = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
   const landmarker = await FaceLandmarker.createFromOptions(fileset, {
@@ -261,10 +315,13 @@ async function start() {
     runningMode: "VIDEO",
     numFaces: 1,
   });
-  statusEl.textContent = "Tracking on. Look at the camera! " + artNote;
+  statusEl.textContent = camError
+    ? "Camera didn't start: " + camError.message + ". Allow access or pick another one."
+    : "Tracking on. Look at the camera! " + artNote;
 
   let lastTime = -1;
   function frame() {
+    if (video.readyState < 2) { requestAnimationFrame(frame); return; }   // no picture yet, or switching
     const W = canvas.width, H = canvas.height;
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, W, H);
